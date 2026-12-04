@@ -1,0 +1,68 @@
+I reviewed the whole file. There's one bug that can crash the app on startup and three that break things users will notice. After those come a few smaller bugs and some code you can delete. Fixes are shown as small patches, not a rewrite.
+
+## Bugs, worst first
+
+**1. The app crashes on startup if `icon.ico` is missing (lines 1385–1388).** `app_icon` only gets a value inside the `if`, but line 1388 uses it either way, so you get a `NameError`. This will happen if you ever ship the app without the icon.
+```python
+if Path(icon_path).is_file():
+    app_icon = QIcon(icon_path)
+    self.setWindowIcon(app_icon)
+    QApplication.instance().setWindowIcon(app_icon)   # indent this line
+```
+
+**2. Cancel doesn't really stop a playlist download.** You set `ignoreerrors: True`, so yt-dlp catches the `DownloadCancelledError` that your progress hook raises, logs it, and moves on to the next item. Each remaining item is still fetched, then fails when the download starts. On a 200-video playlist, Cancel can take minutes. yt-dlp re-raises its own `DownloadCancelled` exception even with `ignoreerrors`, so the fix is one line:
+```python
+from yt_dlp.utils import DownloadCancelled
+class DownloadCancelledError(DownloadCancelled):
+```
+
+**3. Choosing 1440p, 2160p or Maximum quietly gives you 1080p on YouTube.** Your format string tries `avc1+mp4a` first, and YouTube rarely offers H.264 above 1080p. Let yt-dlp sort by resolution first and codec second:
+```python
+if self.file_type == "MP3":
+    format_selector = "bestaudio[ext=m4a]/bestaudio/best"
+    sort = []
+else:
+    format_selector = "bv*+ba/b"
+    res = [] if self.quality == "Maximum" else [f"res:{self.quality[:-1]}"]
+    sort = res + ["vcodec:h264", "acodec:aac"]
+options = {"format": format_selector, "format_sort": sort, ...}
+```
+One trade-off: 4K usually comes as VP9 or AV1, so your code will re-encode it with libx264, which is slow. That leads to bug 4.
+
+**4. Long videos fail with "FFmpeg timed out".** Every encode has a hard 1800-second limit, and a long or 4K re-encode can easily run past 30 minutes. You already have a Cancel button, so drop the limit for encodes:
+```python
+def run_ffmpeg(..., timeout_sec=None):
+    ...
+    if timeout_sec and time.monotonic() - start_time > timeout_sec:
+```
+The cover conversion keeps its `timeout_sec=60`.
+
+**5. Any link with `list=` downloads the whole playlist.** If someone copies a single video while it's playing inside a YouTube Mix or playlist, the URL is `watch?v=X&list=RD...` and Downly grabs every video in it. The simplest fix is to treat a URL with both `v=` and `list=` as one video, unless you add a "Download whole playlist" checkbox (see features).
+
+**6. Error details are thrown away.** `download_failed` only shows the first line of the error. The path of the kept temporary folder is on a later line, so users never see it. Those `.downly-work-*` folders then pile up in their Downloads folder. Show the full message in a popup: your `CompletedPopupDialog` already works for this if you pass it the title and badge text.
+
+**7. The "Requested N items" note is wrong when only "From #" is filled in (line 1326).** `_playlist_total` is already the number of items in the range, not the last item's number. For example, From 10 on a 50-video playlist gives `end_n=41`. Replace lines 1324–1333 with:
+```python
+if self._playlist_total and len(final_files) < self._playlist_total:
+    summary += f"\n\nNote: requested {self._playlist_total} item(s), saved {len(final_files)}."
+```
+
+**8. Titles that contain `___` get cut short.** `safe_title_from_source` uses `rsplit("___", 1)`, so it keeps only the part after the last `___` in the title. Use `stem.split("___", 2)[-1]` instead.
+
+**9. Pressing Cancel can freeze the window for up to 2 seconds.** `request_cancel` runs on the UI thread, and `_terminate_process` calls `proc.wait(timeout=2)`. Calling `proc.terminate()` alone there is enough, because the worker thread already waits for the process.
+
+## Code you can delete
+- **The cover is added twice.** FFmpeg adds it as an `attached_pic` stream, and then mutagen writes it again. Remove the `-i jpg` and `-map 1:v:0 … attached_pic` blocks from `build_mp4_output` and `build_mp3_output` and let mutagen handle the cover. That's about 40 fewer lines. For MP4 it also gets rid of an extra MJPEG "video track" that some players show.
+- **The old `__` filename branches.** `extract_video_id`, `find_thumbnail` and `safe_title_from_source` still check for the old double-underscore naming, but your output template only produces `___` now.
+- **`is_media_file`.** It's a one-line wrapper around `has_streams`, so call `has_streams` directly.
+- **Hard-coded paths.** `FFMPEG_DIRS` points to `D:\` folders that only exist on your machine. Also, the `\\` inside raw strings is doubled. pathlib happens to tolerate that, but it's still wrong.
+
+## Features worth adding (just three)
+1. **A "Whole playlist" checkbox** that appears when a URL has both `v=` and `list=`. This fixes bug 5 properly.
+2. **Remember the last format and quality**, like you already do for bitrate. It's two `save_settings` calls.
+3. **Report skipped playlist items.** Pass yt-dlp a `logger` with an `error()` method, collect what it reports, and add it to the summary. Right now private or deleted videos disappear without a trace.
+
+I'd skip a download queue, a history list, subtitles and themes until users ask for them. Each one adds a lot of code to a single-file app.
+
+---
+I didn't run any of this: yt-dlp and PySide6 aren't installed here. The `ignoreerrors` behaviour in bug 2 is from my memory of yt-dlp's source, so check it once by cancelling a playlist download. The `format_sort` change in bug 3 makes 4K downloads re-encode slowly, so test it on a long video. I can apply all of these to the file if you like.
